@@ -278,6 +278,21 @@ func (s *adminStateRaw) CompareAndSwap(old, new adminState) bool {
 	return s.val.CompareAndSwap(int32(old), int32(new))
 }
 
+// delayOpen reports whether DelayOpen is on for the peer (RFC 4271 Section
+// 8.1.1), and the DelayOpenTimer value to arm when it is. It is read from the
+// live configuration, so that UpdatePeer applies without recreating the peer.
+func (fsm *fsm) delayOpen() (bool, time.Duration) {
+	sec := fsm.pConf.ReadOnly().Timers.Config.DelayOpenTime
+	return sec > 0, delayOpenDuration(sec)
+}
+
+// delayOpenDuration converts a DelayOpenTime in seconds into a duration. A
+// DelayOpenTime is whole seconds, so the largest one that the configuration
+// accepts still fits in a time.Duration.
+func delayOpenDuration(sec uint16) time.Duration {
+	return time.Duration(sec) * time.Second
+}
+
 func initializeConn(fsm *fsm, conn net.Conn) {
 	if err := setPeerConnTTL(fsm, conn); err != nil {
 		fsm.logger.Warn("cannot set TTL",
@@ -344,13 +359,19 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
 		return
 	}
 
-	var conn net.Conn
+	var (
+		conn net.Conn
+		// delayed holds the reader of a connection whose OPEN is delayed,
+		// while it waits for the timer. The OpenSent case takes it over.
+		delayed *delayReader
+	)
 	for {
 		switch ocm.state.Load() {
 		case bgp.BGP_FSM_IDLE:
 			// opensent() took the manager over to stop it.
 			return
 		case bgp.BGP_FSM_CONNECT:
+			delayed = nil
 			conn = ocm.fsm.h.connectLoop(ocm.ctx, delay)
 			// We come back here only when this connection failed, so
 			// the next attempt is a retry.
@@ -367,7 +388,13 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
 			// same compare-and-swap. So the manager is never stopped
 			// after it sent its OPEN: the peer may keep this connection
 			// when it resolves a collision.
-			if !ocm.state.CompareAndSwap(bgp.BGP_FSM_CONNECT, bgp.BGP_FSM_OPENSENT) {
+			//
+			// With DelayOpen the manager stays in Connect until the OPEN
+			// is actually written: no OPEN has been sent while the delay
+			// runs, so it can still be taken over like a manager that
+			// only holds a TCP connection.
+			delayOpen, delayOpenWait := fsm.delayOpen()
+			if !delayOpen && !ocm.state.CompareAndSwap(bgp.BGP_FSM_CONNECT, bgp.BGP_FSM_OPENSENT) {
 				conn.Close()
 				return
 			}
@@ -376,6 +403,93 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
 			initializeConn(fsm, conn)
 			fsm.lock.Unlock()
 
+			if delayOpen {
+				// No OPEN has been sent yet, so on stop the connection is
+				// just closed, without a NOTIFICATION. The reader keeps
+				// running until the timer expires, and is handed over to
+				// the OpenSent case below, so a message that it has partly
+				// read is not dropped by a read deadline.
+				delayed = newDelayReader(ocm.ctx, conn)
+				delayed.start(ocm.fsm.h)
+
+				// Event 20: BGPOpen with DelayOpenTimer running.
+				// Returns true when the connection was handed to the FSM.
+				processOpen := func(fmsg *fsmMsg) bool {
+					if _, ok := fsm.nonOpenBeforeOpen(fmsg); ok {
+						conn.Close()
+						return false
+					}
+					nextState, _, notif := ocm.fsm.handleOpen(fmsg)
+					if nextState != bgp.BGP_FSM_OPENCONFIRM {
+						if notif != nil {
+							_ = fsm.sendNotification(conn, notif)
+						} else {
+							conn.Close()
+						}
+						return false
+					}
+					// Move to OpenSent before the OPEN goes out, as
+					// below. If the session took the manager over
+					// meanwhile, no OPEN has been sent: drop the connection.
+					if !ocm.state.CompareAndSwap(bgp.BGP_FSM_CONNECT, bgp.BGP_FSM_OPENSENT) {
+						conn.Close()
+						return false
+					}
+					if err := fsm.sendOpen(conn); err != nil {
+						conn.Close()
+						ocm.state.Store(bgp.BGP_FSM_CONNECT)
+						return false
+					}
+					ch <- outgoingConn{conn: conn, open: fmsg.MsgData.(*bgp.BGPMessage)}
+					return true
+				}
+
+				delayTimer := time.NewTimer(delayOpenWait)
+				select {
+				case <-delayTimer.C:
+					// Event 12: DelayOpenTimer_Expires. The peer's OPEN
+					// lost the race if it is already queued.
+					select {
+					case fmsg := <-delayed.recvCh:
+						if processOpen(fmsg) {
+							delayed = nil
+							return
+						}
+						delayed = nil
+						continue
+					default:
+					}
+					// Fall through to send the OPEN below. The reader is
+					// left running for the OpenSent case to take over.
+				case fmsg := <-delayed.recvCh:
+					delayTimer.Stop()
+					if processOpen(fmsg) {
+						delayed = nil
+						return
+					}
+					delayed = nil
+					continue
+				case <-delayed.reason:
+					delayTimer.Stop()
+					delayed.stop()
+					delayed = nil
+					continue
+				case <-ocm.ctx.Done():
+					delayTimer.Stop()
+					delayed.stop()
+					return
+				}
+
+				// The peer's OPEN lost the race with the timer, so the
+				// connection carries our OPEN: move to OpenSent, unless the
+				// manager was taken over while the connection was held.
+				if !ocm.state.CompareAndSwap(bgp.BGP_FSM_CONNECT, bgp.BGP_FSM_OPENSENT) {
+					debuglog.Log(fsm.logger, "DelayOpen connection dropped, the session took another connection")
+					delayed.stop()
+					return
+				}
+			}
+
 			if err := fsm.sendOpen(conn); err != nil {
 				conn.Close()
 				ocm.state.Store(bgp.BGP_FSM_CONNECT)
@@ -383,12 +497,25 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
 			}
 			debuglog.Log(fsm.logger, "outgoing connection established")
 		case bgp.BGP_FSM_OPENSENT:
-			recvCh := make(chan *fsmMsg, 1)
-			reasonCh := make(chan fsmStateReason, 1)
-			var wg sync.WaitGroup
-			wg.Add(1)
+			// A connection that waited for its DelayOpenTimer already has
+			// a reader on it, which is taken over: a message that reader
+			// has started to receive must not be dropped.
+			var (
+				recvCh   chan *fsmMsg
+				reasonCh chan fsmStateReason
+				wg       *sync.WaitGroup
+			)
+			if delayed != nil {
+				recvCh, reasonCh, wg = delayed.recvCh, delayed.reason, delayed.wg
+				delayed = nil
+			} else {
+				recvCh = make(chan *fsmMsg, 1)
+				reasonCh = make(chan fsmStateReason, 1)
+				wg = &sync.WaitGroup{}
+				wg.Add(1)
+				go ocm.fsm.h.recvMessage(ocm.ctx, conn, recvCh, reasonCh, wg)
+			}
 			holdTimer := time.NewTimer(time.Second * time.Duration(fsm.opensentHoldTime))
-			go ocm.fsm.h.recvMessage(ocm.ctx, conn, recvCh, reasonCh, &wg)
 			select {
 			case <-holdTimer.C:
 				debuglog.Log(fsm.logger, "outgoing connection closing due to hold timer expired in OPEN SENT state")
@@ -591,6 +718,10 @@ type fsm struct {
 	isEBGP            bool
 	isConfed          bool
 	isTreatAsWithdraw bool
+	delayOpenTimer    *time.Timer
+	// delayReader reads the connection when the DelayOpenTimer expired and
+	// OpenSent was entered with that connection. opensent() takes it over.
+	delayReader *delayReader
 
 	// multiple fsm goroutines access. no lock required due to how they are used.
 	conn net.Conn
@@ -747,6 +878,7 @@ func newFSM(gConf *oc.Global, pConf *oc.Neighbor, state bgp.FSMState, logger *sl
 		resetCh:                  make(chan []byte, 1),
 		outgoingConnCh:           make(chan outgoingConn, 1),
 		logger:                   logger,
+		delayOpenTimer:           time.NewTimer(time.Hour),
 	}
 	fsm.pConf.Update(pConf)
 	fsm.familyMap.Store(make(map[bgp.Family]bgp.BGPAddPathMode))
@@ -756,6 +888,7 @@ func newFSM(gConf *oc.Global, pConf *oc.Neighbor, state bgp.FSMState, logger *sl
 		adminState = adminStateDown
 	}
 	fsm.adminState.Store(adminState)
+	fsm.delayOpenTimer.Stop()
 	return fsm
 }
 
@@ -1057,6 +1190,16 @@ func (fsm *fsm) sendOpen(conn net.Conn) error {
 	return nil
 }
 
+// sendOpenAndTransition sends the OPEN on conn and returns the transition to
+// OpenSent. fsm.lock must not be held.
+func (fsm *fsm) sendOpenAndTransition(conn net.Conn) (bgp.FSMState, *fsmStateReason) {
+	if err := fsm.sendOpen(conn); err != nil {
+		conn.Close()
+		return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, []byte(err.Error()))
+	}
+	return bgp.BGP_FSM_OPENSENT, newfsmStateReason(fsmNewConnection, nil, nil)
+}
+
 func (fsm *fsm) start(wg *sync.WaitGroup, callback func(*fsmMsg)) {
 	ctx, cancel := context.WithCancel(context.Background())
 	fsm.h = &fsmHandler{
@@ -1278,6 +1421,54 @@ func (h *fsmHandler) connectLoop(ctx context.Context, delay time.Duration) net.C
 
 func (h *fsmHandler) active(ctx context.Context) (bgp.FSMState, *fsmStateReason) {
 	fsm := h.fsm
+	defer fsm.delayOpenTimer.Stop()
+
+	// Connection held, and its reader, while DelayOpenTimer runs. It is nil
+	// when no connection is held. The channels are nil then, so that their
+	// select cases are disabled.
+	var (
+		delayed       *delayReader
+		delayRecvCh   chan *fsmMsg
+		delayReasonCh chan fsmStateReason
+	)
+
+	// releaseDelayed forgets the held connection without closing it. The
+	// reader keeps running: a message it has started to read is not dropped.
+	releaseDelayed := func() {
+		delayed, delayRecvCh, delayReasonCh = nil, nil, nil
+	}
+	dropDelayed := func() {
+		if delayed == nil {
+			return
+		}
+		delayed.stop()
+		releaseDelayed()
+	}
+	defer dropDelayed()
+
+	// Event 20: peer's OPEN received while DelayOpenTimer is running.
+	onDelayedOpen := func(fmsg *fsmMsg) (bgp.FSMState, *fsmStateReason) {
+		conn := delayed.conn
+		releaseDelayed()
+		if reason, ok := fsm.nonOpenBeforeOpen(fmsg); ok {
+			conn.Close()
+			return bgp.BGP_FSM_IDLE, reason
+		}
+		nextState, reason, notif := fsm.handleOpen(fmsg)
+		if nextState != bgp.BGP_FSM_OPENCONFIRM {
+			if notif != nil {
+				_ = fsm.sendNotification(conn, notif)
+			} else {
+				conn.Close()
+			}
+			return nextState, reason
+		}
+		if err := fsm.sendOpen(conn); err != nil {
+			conn.Close()
+			return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, []byte(err.Error()))
+		}
+		return fsm.acceptOpen(fmsg.MsgData.(*bgp.BGPMessage))
+	}
 
 	if fsm.outgoingConnMgr == nil || fsm.outgoingConnMgr.ctx.Err() != nil {
 		fsm.logger.Info("starting outgoing connection manager")
@@ -1293,18 +1484,41 @@ func (h *fsmHandler) active(ctx context.Context) (bgp.FSMState, *fsmStateReason)
 				break
 			}
 
+			dropDelayed()
+
 			fsm.lock.Lock()
 			fsm.conn = conn
 			initializeConn(fsm, conn)
-			fsm.lock.Unlock()
 
-			// we don't implement delayed open timer so move to opensent right
-			// away.
-			if err := fsm.sendOpen(conn); err != nil {
-				return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, []byte(err.Error()))
+			// RFC 4271 Section 8.1.1: with DelayOpen on, a successful
+			// TCP connection arms the DelayOpenTimer and stays in Active
+			// instead of sending an OPEN.
+			if delayOpen, delayOpenWait := fsm.delayOpen(); delayOpen {
+				debuglog.Log(fsm.logger, "DelayOpen enabled, starting DelayOpenTimer",
+					slog.String("State", fsm.state.String()),
+					slog.Duration("DelayOpenTime", delayOpenWait))
+				fsm.delayOpenTimer.Stop()
+				fsm.delayOpenTimer.Reset(delayOpenWait)
+				delayed = newDelayReader(ctx, conn)
+				delayRecvCh, delayReasonCh = delayed.recvCh, delayed.reason
+				delayed.start(h)
+				fsm.lock.Unlock()
+				continue
 			}
-			return bgp.BGP_FSM_OPENSENT, newfsmStateReason(fsmNewConnection, nil, nil)
+
+			// No DelayOpen: send the OPEN and move to OpenSent at once.
+			fsm.lock.Unlock()
+			return fsm.sendOpenAndTransition(conn)
 		case result := <-fsm.outgoingConnCh:
+			if delayed != nil {
+				// Collision with the connection held for DelayOpen.
+				if !fsm.resolveCollision(result.open.Body.(*bgp.BGPOpen), delayed.conn, result.conn) {
+					// The incoming connection is kept; keep waiting on it.
+					continue
+				}
+				fsm.delayOpenTimer.Stop()
+				dropDelayed()
+			}
 			b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
 			result.conn.SetWriteDeadline(time.Now().Add(time.Second))
 			if _, err := result.conn.Write(b); err != nil {
@@ -1330,6 +1544,31 @@ func (h *fsmHandler) active(ctx context.Context) (bgp.FSMState, *fsmStateReason)
 
 				return bgp.BGP_FSM_OPENCONFIRM, newfsmStateReason(fsmOpenMsgReceived, nil, nil)
 			}
+		case fmsg := <-delayRecvCh:
+			fsm.delayOpenTimer.Stop()
+			return onDelayedOpen(fmsg)
+		case r := <-delayReasonCh:
+			fsm.delayOpenTimer.Stop()
+			dropDelayed()
+			return bgp.BGP_FSM_IDLE, &r
+		case <-fsm.delayOpenTimer.C:
+			// Event 12: DelayOpenTimer_Expires. Send OPEN and go to OpenSent.
+			debuglog.Log(fsm.logger, "DelayOpenTimer expired", slog.String("State", fsm.state.String()))
+
+			select {
+			case fmsg := <-delayRecvCh:
+				// peer's OPEN won the race with the timer
+				return onDelayedOpen(fmsg)
+			default:
+			}
+			nextState, reason := fsm.sendOpenAndTransition(delayed.conn)
+			if nextState == bgp.BGP_FSM_OPENSENT {
+				// OpenSent keeps reading this connection, so hand the
+				// running reader over to it rather than starting another.
+				fsm.delayReader = delayed
+				releaseDelayed()
+			}
+			return nextState, reason
 		case communication := <-fsm.resetCh:
 			// ResetPeer. There is no connection to send the
 			// NOTIFICATION on, except the one of the manager.
@@ -1710,6 +1949,43 @@ func (h *fsmHandler) recvMessage(ctx context.Context, conn net.Conn, recvChan ch
 	}
 }
 
+// delayReader reads the first message of a connection whose OPEN is delayed.
+// It stays running while the timer runs and is handed over to opensent() when
+// the timer expires, so that a message that was partly read is never dropped:
+// a read deadline is only ever used to stop it together with the connection.
+type delayReader struct {
+	conn net.Conn
+	// recvCh delivers the first message, reason a read failure. Both are
+	// buffered, so the goroutine never blocks on a receiver that moved on.
+	recvCh chan *fsmMsg
+	reason chan fsmStateReason
+	wg     *sync.WaitGroup
+	ctx    context.Context
+}
+
+func newDelayReader(ctx context.Context, conn net.Conn) *delayReader {
+	return &delayReader{
+		conn:   conn,
+		recvCh: make(chan *fsmMsg, 1),
+		reason: make(chan fsmStateReason, 1),
+		wg:     &sync.WaitGroup{},
+		ctx:    ctx,
+	}
+}
+
+// start reads one message on the connection.
+func (d *delayReader) start(h *fsmHandler) {
+	d.wg.Add(1)
+	go h.recvMessage(d.ctx, d.conn, d.recvCh, d.reason, d.wg)
+}
+
+// stop closes the connection, which ends the reader, and waits for it. It is
+// only called when the connection is not used any more.
+func (d *delayReader) stop() {
+	d.conn.Close()
+	d.wg.Wait()
+}
+
 // needs to be called with fsm.lock held
 func open2Cap(open *bgp.BGPOpen, n *oc.Neighbor) (map[bgp.BGPCapabilityCode][]bgp.ParameterCapabilityInterface, map[bgp.Family]bgp.BGPAddPathMode) {
 	capMap := make(map[bgp.BGPCapabilityCode][]bgp.ParameterCapabilityInterface)
@@ -1766,6 +2042,22 @@ func open2Cap(open *bgp.BGPOpen, n *oc.Neighbor) (map[bgp.BGPCapabilityCode][]bg
 		}
 	}
 	return capMap, negotiated
+}
+
+// nonOpenBeforeOpen reports whether fmsg is a well-formed message other
+// than OPEN received while DelayOpenTimer runs. RFC 4271 8.2.2 (Events 8,
+// 10-11, 13, 19, 23, 25-28): drop the connection, send no NOTIFICATION.
+func (fsm *fsm) nonOpenBeforeOpen(fmsg *fsmMsg) (*fsmStateReason, bool) {
+	m, ok := fmsg.MsgData.(*bgp.BGPMessage)
+	if !ok || m.Header.Type == bgp.BGP_MSG_OPEN {
+		return nil, false
+	}
+	if m.Header.Type == bgp.BGP_MSG_NOTIFICATION {
+		body := m.Body.(*bgp.BGPNotification)
+		fsm.logRecvNotification(body)
+		return newfsmStateReason(fsmNotificationRecv, body, nil), true
+	}
+	return newfsmStateReason(fsmInvalidMsg, nil, nil), true
 }
 
 func (fsm *fsm) handleOpen(fmsg *fsmMsg) (bgp.FSMState, *fsmStateReason, *bgp.BGPMessage) {
@@ -1830,7 +2122,10 @@ func (fsm *fsm) acceptOpen(m *bgp.BGPMessage) (bgp.FSMState, *fsmStateReason) {
 		return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, nil)
 	}
 	// Stop trying to connect, unless the manager has moved to
-	// OpenSent to send its OPEN (see outgoingConnManager.run()).
+	// OpenSent to send its OPEN (see outgoingConnManager.run()). A
+	// manager that is only held by its DelayOpenTimer is still in
+	// Connect, so this takes it over too, and its connection is closed
+	// without an OPEN ever going out.
 	if fsm.outgoingConnMgr.state.CompareAndSwap(bgp.BGP_FSM_CONNECT, bgp.BGP_FSM_IDLE) {
 		fsm.outgoingConnMgr.stop(nil)
 	}
@@ -1842,11 +2137,24 @@ func (fsm *fsm) acceptOpen(m *bgp.BGPMessage) (bgp.FSMState, *fsmStateReason) {
 func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReason) {
 	fsm := h.fsm
 
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	reasonCh := make(chan fsmStateReason, 1)
-	recvChan := make(chan *fsmMsg, 1)
-	go h.recvMessage(ctx, fsm.conn, recvChan, reasonCh, wg)
+	// A connection that waited for its DelayOpenTimer already has a reader
+	// on it, which is taken over here: a message that reader has started to
+	// receive must not be dropped.
+	var (
+		wg       *sync.WaitGroup
+		reasonCh chan fsmStateReason
+		recvChan chan *fsmMsg
+	)
+	if adopted := fsm.delayReader; adopted != nil {
+		wg, reasonCh, recvChan = adopted.wg, adopted.reason, adopted.recvCh
+		fsm.delayReader = nil
+	} else {
+		wg = &sync.WaitGroup{}
+		wg.Add(1)
+		reasonCh = make(chan fsmStateReason, 1)
+		recvChan = make(chan *fsmMsg, 1)
+		go h.recvMessage(ctx, fsm.conn, recvChan, reasonCh, wg)
+	}
 
 	defer func() {
 		// for to stop the recv goroutine

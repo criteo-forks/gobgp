@@ -163,3 +163,20 @@ func TestConfigError(t *testing.T) {
 	expectedErr := "decoding failed due to the following error(s):\n\n'global.config' has invalid keys: port-oops"
 	assert.Equal(err.Error(), expectedErr)
 }
+
+func TestTimersConfigEqualWithDelayOpen(t *testing.T) {
+	a := TimersConfig{
+		ConnectRetry:                 120,
+		HoldTime:                     90,
+		KeepaliveInterval:            30,
+		MinimumAdvertisementInterval: 30,
+		IdleHoldTimeAfterReset:       30,
+		DelayOpenTime:                120,
+	}
+	b := a
+
+	assert.True(t, a.Equal(&b))
+
+	b.DelayOpenTime = 60
+	assert.False(t, a.Equal(&b))
+}

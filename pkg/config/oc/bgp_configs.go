@@ -3137,6 +3137,11 @@ type TimersState struct {
 	// Time interval in seconds that a BGP session will be
 	// in idle state after neighbor reset operation.
 	IdleHoldTimeAfterReset float64 `mapstructure:"idle-hold-time-after-reset" json:"idle-hold-time-after-reset,omitempty"`
+	// original -> gobgp:delay-open-time
+	// RFC 4271 Section 8.1.1 DelayOpen optional session attribute.
+	// Initial value for DelayOpenTimer in seconds. The OPEN
+	// message is delayed when this is greater than 0.
+	DelayOpenTime uint16 `mapstructure:"delay-open-time" json:"delay-open-time,omitempty"`
 	// original -> gobgp:downtime
 	// gobgp:downtime's original type is yang:timeticks.
 	// This timer determines the amount of time since the
@@ -3184,6 +3189,11 @@ type TimersConfig struct {
 	// Time interval in seconds that a BGP session will be
 	// in idle state after neighbor reset operation.
 	IdleHoldTimeAfterReset float64 `mapstructure:"idle-hold-time-after-reset" json:"idle-hold-time-after-reset,omitempty"`
+	// original -> gobgp:delay-open-time
+	// RFC 4271 Section 8.1.1 DelayOpen optional session attribute.
+	// Initial value for DelayOpenTimer in seconds. The OPEN
+	// message is delayed when this is greater than 0.
+	DelayOpenTime uint16 `mapstructure:"delay-open-time" json:"delay-open-time,omitempty"`
 }
 
 func (lhs *TimersConfig) Equal(rhs *TimersConfig) bool {
@@ -3203,6 +3213,9 @@ func (lhs *TimersConfig) Equal(rhs *TimersConfig) bool {
 		return false
 	}
 	if lhs.IdleHoldTimeAfterReset != rhs.IdleHoldTimeAfterReset {
+		return false
+	}
+	if lhs.DelayOpenTime != rhs.DelayOpenTime {
 		return false
 	}
 	return true

@@ -915,6 +915,8 @@ message TimersConfig {
   uint64 keepalive_interval = 3;
   uint64 minimum_advertisement_interval = 4;
   uint64 idle_hold_time_after_reset = 5;
+  // RFC 4271 Section 8.1.1 DelayOpen. Whole seconds; 0 disables it.
+  uint64 delay_open_time = 6;
 }
 
 message TimersState {
