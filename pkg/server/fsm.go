@@ -374,19 +374,13 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
 
 			fsm.lock.Lock()
 			initializeConn(fsm, conn)
-			conf := fsm.pConf.ReadCopy()
-			open := buildopen(fsm.gConf, &conf)
-			fsm.pConf.Update(&conf)
 			fsm.lock.Unlock()
-			b, _ := open.Serialize()
 
-			conn.SetWriteDeadline(time.Now().Add(time.Second))
-			if _, err := conn.Write(b); err != nil {
+			if err := fsm.sendOpen(conn); err != nil {
 				conn.Close()
 				ocm.state.Store(bgp.BGP_FSM_CONNECT)
 				continue
 			}
-			fsm.bgpMessageStateUpdate(bgp.BGP_MSG_OPEN, false)
 			debuglog.Log(fsm.logger, "outgoing connection established")
 		case bgp.BGP_FSM_OPENSENT:
 			recvCh := make(chan *fsmMsg, 1)
@@ -1045,6 +1039,24 @@ func (fsm *fsm) logRecvNotification(body *bgp.BGPNotification) {
 	}
 }
 
+// sendOpen builds the OPEN from the current configuration and writes it on
+// conn.
+func (fsm *fsm) sendOpen(conn net.Conn) error {
+	fsm.lock.Lock()
+	conf := fsm.pConf.ReadCopy()
+	m := buildopen(fsm.gConf, &conf)
+	fsm.pConf.Update(&conf)
+	fsm.lock.Unlock()
+
+	b, _ := m.Serialize()
+	conn.SetWriteDeadline(time.Now().Add(time.Second))
+	if _, err := conn.Write(b); err != nil {
+		return err
+	}
+	fsm.bgpMessageStateUpdate(bgp.BGP_MSG_OPEN, false)
+	return nil
+}
+
 func (fsm *fsm) start(wg *sync.WaitGroup, callback func(*fsmMsg)) {
 	ctx, cancel := context.WithCancel(context.Background())
 	fsm.h = &fsmHandler{
@@ -1284,21 +1296,14 @@ func (h *fsmHandler) active(ctx context.Context) (bgp.FSMState, *fsmStateReason)
 			fsm.lock.Lock()
 			fsm.conn = conn
 			initializeConn(fsm, conn)
-			// we don't implement delayed open timer so move to opensent right
-			// away.
-			conf := fsm.pConf.ReadCopy()
-			m := buildopen(fsm.gConf, &conf)
-			fsm.pConf.Update(&conf)
 			fsm.lock.Unlock()
 
-			b, _ := m.Serialize()
-			conn.SetWriteDeadline(time.Now().Add(time.Second))
-			_, err := conn.Write(b)
-			if err == nil {
-				fsm.bgpMessageStateUpdate(m.Header.Type, false)
-				return bgp.BGP_FSM_OPENSENT, newfsmStateReason(fsmNewConnection, nil, nil)
+			// we don't implement delayed open timer so move to opensent right
+			// away.
+			if err := fsm.sendOpen(conn); err != nil {
+				return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, []byte(err.Error()))
 			}
-			return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, []byte(err.Error()))
+			return bgp.BGP_FSM_OPENSENT, newfsmStateReason(fsmNewConnection, nil, nil)
 		case result := <-fsm.outgoingConnCh:
 			b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
 			result.conn.SetWriteDeadline(time.Now().Add(time.Second))
@@ -1801,6 +1806,39 @@ func (fsm *fsm) handleOpen(fmsg *fsmMsg) (bgp.FSMState, *fsmStateReason, *bgp.BG
 	panic("handleOpen was called with invalid fsmMsg")
 }
 
+// acceptOpen finishes receiving the peer's OPEN on fsm.conn: resolves a
+// collision with a pending outgoing connection, sends KEEPALIVE.
+func (fsm *fsm) acceptOpen(m *bgp.BGPMessage) (bgp.FSMState, *fsmStateReason) {
+	fsm.lock.Lock()
+	fsm.recvOpen = m
+	fsm.lock.Unlock()
+
+	if outConn, ok := fsm.tryReceiveOutgoingConn(); ok {
+		// collision detected
+		if fsm.resolveCollision(m.Body.(*bgp.BGPOpen), fsm.conn, outConn.conn) {
+			fsm.conn = outConn.conn
+			fsm.lock.Lock()
+			fsm.recvOpen = outConn.open
+			fsm.lock.Unlock()
+		}
+	}
+
+	b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
+	fsm.conn.SetWriteDeadline(time.Now().Add(time.Second))
+	if _, err := fsm.conn.Write(b); err != nil {
+		fsm.conn.Close()
+		return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, nil)
+	}
+	// Stop trying to connect, unless the manager has moved to
+	// OpenSent to send its OPEN (see outgoingConnManager.run()).
+	if fsm.outgoingConnMgr.state.CompareAndSwap(bgp.BGP_FSM_CONNECT, bgp.BGP_FSM_IDLE) {
+		fsm.outgoingConnMgr.stop(nil)
+	}
+
+	fsm.bgpMessageStateUpdate(bgp.BGP_MSG_KEEPALIVE, false)
+	return bgp.BGP_FSM_OPENCONFIRM, newfsmStateReason(fsmOpenMsgReceived, nil, nil)
+}
+
 func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReason) {
 	fsm := h.fsm
 
@@ -1846,36 +1884,7 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
 				}
 				return nextState, reason
 			}
-			m := e.MsgData.(*bgp.BGPMessage)
-
-			fsm.lock.Lock()
-			fsm.recvOpen = m
-			fsm.lock.Unlock()
-
-			if outConn, ok := fsm.tryReceiveOutgoingConn(); ok {
-				// collision detected
-				if fsm.resolveCollision(m.Body.(*bgp.BGPOpen), fsm.conn, outConn.conn) {
-					fsm.conn = outConn.conn
-					fsm.lock.Lock()
-					fsm.recvOpen = outConn.open
-					fsm.lock.Unlock()
-				}
-			}
-
-			b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
-			fsm.conn.SetWriteDeadline(time.Now().Add(time.Second))
-			if _, err := fsm.conn.Write(b); err != nil {
-				fsm.conn.Close()
-				return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, nil)
-			}
-			// Stop trying to connect, unless the manager has moved to
-			// OpenSent to send its OPEN (see outgoingConnManager.run()).
-			if fsm.outgoingConnMgr.state.CompareAndSwap(bgp.BGP_FSM_CONNECT, bgp.BGP_FSM_IDLE) {
-				fsm.outgoingConnMgr.stop(nil)
-			}
-
-			fsm.bgpMessageStateUpdate(bgp.BGP_MSG_KEEPALIVE, false)
-			return bgp.BGP_FSM_OPENCONFIRM, newfsmStateReason(fsmOpenMsgReceived, nil, nil)
+			return fsm.acceptOpen(e.MsgData.(*bgp.BGPMessage))
 		case result := <-fsm.outgoingConnCh:
 			// The peer's OPEN arrived on our own connection, while the
 			// incoming connection waits for the peer's OPEN. RFC 4271
