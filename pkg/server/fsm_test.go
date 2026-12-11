@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
 	"sync"
@@ -2280,6 +2281,323 @@ func TestResolveCollision(t *testing.T) {
 			require.Equal(t, uint8(bgp.BGP_ERROR_CEASE), n.ErrorCode)
 			require.Equal(t, uint8(bgp.BGP_ERROR_SUB_CONNECTION_COLLISION_RESOLUTION), n.ErrorSubcode)
 			require.Empty(t, winner.GetSentMessages())
+		})
+	}
+}
+
+// TestDelayOpenDuration pins the conversion of a configured DelayOpenTime to a
+// wait, including the largest value the configuration accepts.
+func TestDelayOpenDuration(t *testing.T) {
+	require.Equal(t, time.Duration(0), delayOpenDuration(0))
+	require.Equal(t, time.Second, delayOpenDuration(1))
+	require.Equal(t, 30*time.Second, delayOpenDuration(30))
+	require.Equal(t, time.Duration(math.MaxUint16)*time.Second, delayOpenDuration(math.MaxUint16))
+}
+
+// RFC 4271 8.2.2 (Active, Events 8, 10-11, 13, 19, 23, 25-28): a message
+// other than OPEN while DelayOpenTimer runs drops the connection to Idle,
+// with no NOTIFICATION.
+func TestFSMHandlerActive_DelayOpenNonOpenMessage(t *testing.T) {
+	tests := []struct {
+		name       string
+		msg        *bgp.BGPMessage
+		wantReason fsmStateReasonType
+	}{
+		{"keepalive", bgp.NewBGPKeepAliveMessage(), fsmInvalidMsg},
+		{"update", bgp.NewBGPUpdateMessage(nil, nil, nil), fsmInvalidMsg},
+		{"notification", bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_ADMINISTRATIVE_SHUTDOWN, nil), fsmNotificationRecv},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := NewMockConnection()
+			p, h := makePeerAndHandler(m)
+			t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+			conf := p.fsm.pConf.ReadCopy()
+			conf.Timers.Config.DelayOpenTime = 60
+			p.fsm.pConf.Update(&conf)
+
+			p.fsm.connCh <- m
+			go m.PushBgpMessage(tt.msg)
+
+			type result struct {
+				state  bgp.FSMState
+				reason *fsmStateReason
+			}
+			done := make(chan result, 1)
+			go func() {
+				s, r := h.active(t.Context())
+				done <- result{s, r}
+			}()
+			select {
+			case r := <-done:
+				require.Equal(t, bgp.BGP_FSM_IDLE, r.state)
+				require.Equal(t, tt.wantReason, r.reason.Type)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the FSM state function did not return")
+			}
+			require.Empty(t, m.GetSentMessages())
+		})
+	}
+}
+
+// delayOpenPeer returns a peer whose configuration is valid for building an
+// OPEN, with DelayOpen on.
+func delayOpenPeer(t *testing.T, conn net.Conn, delayOpenTime uint16) (*peer, *fsmHandler) {
+	t.Helper()
+	p, h := makePeerAndHandler(conn)
+	conf := p.fsm.pConf.ReadCopy()
+	conf.Transport.Config.PassiveMode = true
+	conf.Config.LocalAs = 65001
+	conf.Config.PeerAs = 65002
+	conf.Timers.Config.DelayOpenTime = delayOpenTime
+	p.fsm.pConf.Update(&conf)
+	p.fsm.gConf.Config.RouterId = netip.MustParseAddr("10.0.0.9")
+	p.fsm.opensentHoldTime = 10
+	return p, h
+}
+
+// A delay-open-time changed after the FSM was created applies to the next
+// connection.
+func TestFSMHandlerActive_DelayOpenTimeUpdated(t *testing.T) {
+	m := NewMockConnection()
+	p, h := makePeerAndHandler(m)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+
+	// The FSM was created with DelayOpen off.
+	conf := p.fsm.pConf.ReadCopy()
+	conf.Transport.Config.PassiveMode = true
+	conf.Config.LocalAs = 65001
+	conf.Config.PeerAs = 65002
+	conf.Timers.Config.DelayOpenTime = 60
+	p.fsm.pConf.Update(&conf)
+	p.fsm.gConf.Config.RouterId = netip.MustParseAddr("10.0.0.9")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan struct{})
+	p.fsm.connCh <- m
+	go func() {
+		h.active(ctx)
+		close(stopped)
+	}()
+	require.Never(t, func() bool { return len(m.GetSentMessages()) > 0 },
+		300*time.Millisecond, 10*time.Millisecond, "OPEN sent while DelayOpenTimer runs")
+	cancel()
+	<-stopped
+}
+
+// The outgoing connection manager has not sent an OPEN while DelayOpenTimer
+// runs, so it must not look like it has: keepForIdle() and acceptOpen() stop
+// it only in Connect.
+func TestOutgoingConnManager_DelayOpenStaysInConnect(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { l.Close() })
+
+	m := NewMockConnection()
+	p, h := delayOpenPeer(t, m, 60)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+	conf := p.fsm.pConf.ReadCopy()
+	conf.Transport.Config.PassiveMode = false
+	conf.State.NeighborAddress = netip.MustParseAddr("127.0.0.1")
+	conf.Transport.Config.LocalAddress = netip.MustParseAddr("127.0.0.1")
+	conf.Transport.Config.RemotePort = uint16(l.Addr().(*net.TCPAddr).Port)
+	p.fsm.pConf.Update(&conf)
+
+	ocm := newOutGoingConnManager(t.Context(), p.fsm, 0)
+	t.Cleanup(func() { ocm.stop(nil) })
+	c, err := l.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { c.Close() })
+
+	require.Never(t, func() bool { return ocm.state.Load() != bgp.BGP_FSM_CONNECT },
+		300*time.Millisecond, 10*time.Millisecond, "manager left Connect before sending an OPEN")
+}
+
+// The session takes the manager over while the peer's OPEN is being handled
+// on its connection: no OPEN has gone out, so the connection is dropped
+// without one rather than answered, and the manager is not set to Connect.
+func TestOutgoingConnManager_DelayOpenTakenOverBeforeOpen(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { l.Close() })
+
+	m := NewMockConnection()
+	p, h := delayOpenPeer(t, m, 60)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+	conf := p.fsm.pConf.ReadCopy()
+	conf.Transport.Config.PassiveMode = false
+	conf.State.NeighborAddress = netip.MustParseAddr("127.0.0.1")
+	conf.Transport.Config.LocalAddress = netip.MustParseAddr("127.0.0.1")
+	conf.Transport.Config.RemotePort = uint16(l.Addr().(*net.TCPAddr).Port)
+	p.fsm.pConf.Update(&conf)
+
+	ocm := newOutGoingConnManager(t.Context(), p.fsm, 0)
+	t.Cleanup(func() { ocm.stop(nil) })
+	c, err := l.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { c.Close() })
+
+	// What acceptOpen() does first, before it stops the manager.
+	require.True(t, ocm.state.CompareAndSwap(bgp.BGP_FSM_CONNECT, bgp.BGP_FSM_IDLE))
+
+	open, err := bgp.NewBGPOpenMessage(65002, 90, netip.MustParseAddr("10.0.0.1"), nil)
+	require.NoError(t, err)
+	b, err := open.Serialize()
+	require.NoError(t, err)
+	_, err = c.Write(b)
+	require.NoError(t, err)
+
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(5*time.Second)))
+	n, err := c.Read(make([]byte, bgp.BGP_HEADER_LENGTH))
+	require.Equal(t, 0, n, "an OPEN was sent after the manager was taken over")
+	require.ErrorIs(t, err, io.EOF)
+	require.Equal(t, bgp.BGP_FSM_IDLE, ocm.state.Load())
+	require.Empty(t, p.fsm.outgoingConnCh)
+}
+
+// A message that the delay reader has started to read when DelayOpenTimer
+// expires is not lost: the OpenSent state continues with it.
+func TestFSMHandler_DelayOpenPartialOpenAcrossTimer(t *testing.T) {
+	m := NewMockConnection()
+	p, h := delayOpenPeer(t, m, 1)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+
+	open, err := bgp.NewBGPOpenMessage(65002, 90, netip.MustParseAddr("10.0.0.1"), nil)
+	require.NoError(t, err)
+	b, err := open.Serialize()
+	require.NoError(t, err)
+
+	type result struct {
+		state  bgp.FSMState
+		reason *fsmStateReason
+	}
+	activeDone := make(chan result, 1)
+	p.fsm.connCh <- m
+	go func() {
+		s, r := h.active(t.Context())
+		activeDone <- result{s, r}
+	}()
+
+	// Half of the header, then the timer expires.
+	_, err = m.remote.Write(b[:10])
+	require.NoError(t, err)
+	select {
+	case r := <-activeDone:
+		require.Equal(t, bgp.BGP_FSM_OPENSENT, r.state)
+	case <-time.After(5 * time.Second):
+		t.Fatal("DelayOpenTimer did not expire")
+	}
+
+	opensentDone := make(chan result, 1)
+	go func() {
+		s, r := h.opensent(t.Context())
+		opensentDone <- result{s, r}
+	}()
+	go m.remote.Write(b[10:])
+	select {
+	case r := <-opensentDone:
+		require.Equal(t, bgp.BGP_FSM_OPENCONFIRM, r.state, "reason: %v", r.reason)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the FSM state function did not return")
+	}
+}
+
+// A second incoming connection while one is held for DelayOpenTimer closes
+// the held one and restarts the delay on the new one.
+func TestFSMHandlerActive_DelayOpenSecondConnection(t *testing.T) {
+	first, second := NewMockConnection(), NewMockConnection()
+	p, h := delayOpenPeer(t, first, 60)
+	t.Cleanup(func() {
+		cleanPeerAndHandler(p, h)
+		first.Close()
+		second.Close()
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan struct{})
+	p.fsm.connCh <- first
+	go func() {
+		h.active(ctx)
+		close(stopped)
+	}()
+	// active() has taken the first connection once the channel is empty.
+	require.Eventually(t, func() bool { return len(p.fsm.connCh) == 0 },
+		time.Second, time.Millisecond)
+	p.fsm.connCh <- second
+
+	require.Eventually(t, func() bool {
+		_, err := first.Write([]byte{0})
+		return err != nil
+	}, time.Second, 10*time.Millisecond, "the held connection was not closed")
+	require.Never(t, func() bool {
+		return len(first.GetSentMessages()) > 0 || len(second.GetSentMessages()) > 0
+	}, 300*time.Millisecond, 10*time.Millisecond, "OPEN sent while DelayOpenTimer runs")
+	cancel()
+	<-stopped
+}
+
+// An outgoing connection that carries the peer's OPEN while an incoming one
+// is held for DelayOpenTimer is a collision (RFC 4271 Section 6.8).
+func TestFSMHandlerActive_DelayOpenCollision(t *testing.T) {
+	tests := []struct {
+		name         string
+		localID      string
+		remoteID     string
+		wantOutgoing bool
+	}{
+		{"local ID is higher", "10.0.0.9", "10.0.0.1", true},
+		{"remote ID is higher", "10.0.0.1", "10.0.0.9", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			held, outgoing := NewMockConnection(), NewMockConnection()
+			p, h := delayOpenPeer(t, held, 60)
+			t.Cleanup(func() {
+				cleanPeerAndHandler(p, h)
+				held.Close()
+				outgoing.Close()
+			})
+			p.fsm.gConf.Config.RouterId = netip.MustParseAddr(tt.localID)
+			open, err := bgp.NewBGPOpenMessage(65002, 90, netip.MustParseAddr(tt.remoteID), nil)
+			require.NoError(t, err)
+
+			type result struct {
+				state  bgp.FSMState
+				reason *fsmStateReason
+			}
+			done := make(chan result, 1)
+			p.fsm.connCh <- held
+			go func() {
+				s, r := h.active(t.Context())
+				done <- result{s, r}
+			}()
+			require.Eventually(t, func() bool { return len(p.fsm.connCh) == 0 },
+				time.Second, time.Millisecond)
+			p.fsm.outgoingConnCh <- outgoingConn{conn: outgoing, open: open}
+
+			if tt.wantOutgoing {
+				requireCollisionCease(t, sentMessage(t, held, 0))
+				require.Equal(t, uint8(bgp.BGP_MSG_KEEPALIVE), sentMessage(t, outgoing, 0).Header.Type)
+			} else {
+				requireCollisionCease(t, sentMessage(t, outgoing, 0))
+				// Still holding the incoming connection: its OPEN completes
+				// the session.
+				go held.PushBgpMessage(open)
+				require.Equal(t, uint8(bgp.BGP_MSG_OPEN), sentMessage(t, held, 0).Header.Type)
+				require.Equal(t, uint8(bgp.BGP_MSG_KEEPALIVE), sentMessage(t, held, 1).Header.Type)
+			}
+
+			select {
+			case r := <-done:
+				require.Equal(t, bgp.BGP_FSM_OPENCONFIRM, r.state, "reason: %v", r.reason)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the FSM state function did not return")
+			}
+			if tt.wantOutgoing {
+				require.Same(t, outgoing, p.fsm.conn)
+			} else {
+				require.Same(t, held, p.fsm.conn)
+			}
 		})
 	}
 }

@@ -169,6 +169,49 @@ func TestNewPeerGroupFromAPIStructTcpAo(t *testing.T) {
 	})
 }
 
+func TestNewNeighborFromAPIStructDelayOpenTimers(t *testing.T) {
+	peer := &api.Peer{
+		Conf: &api.PeerConf{
+			NeighborAddress: "192.0.2.2",
+			PeerAsn:         65001,
+			LocalAsn:        65000,
+			Type:            api.PeerType_PEER_TYPE_EXTERNAL,
+		},
+		Timers: &api.Timers{
+			Config: &api.TimersConfig{
+				ConnectRetry:  120,
+				HoldTime:      90,
+				DelayOpenTime: 60,
+			},
+		},
+	}
+
+	n, err := newNeighborFromAPIStruct(peer)
+	require.NoError(t, err)
+	assert.Equal(t, uint16(60), n.Timers.Config.DelayOpenTime)
+}
+
+// A delay-open-time is whole seconds, so a value that the configuration cannot
+// hold is rejected instead of wrapping to a shorter delay.
+func TestNewNeighborFromAPIStructDelayOpenTimeOutOfRange(t *testing.T) {
+	peer := &api.Peer{
+		Conf: &api.PeerConf{
+			NeighborAddress: "192.0.2.2",
+			PeerAsn:         65001,
+			LocalAsn:        65000,
+			Type:            api.PeerType_PEER_TYPE_EXTERNAL,
+		},
+		Timers: &api.Timers{
+			Config: &api.TimersConfig{
+				DelayOpenTime: uint64(^uint16(0)) + 1,
+			},
+		},
+	}
+
+	_, err := newNeighborFromAPIStruct(peer)
+	require.Error(t, err)
+}
+
 func TestToPathApi(t *testing.T) {
 	type args struct {
 		path            *table.Path

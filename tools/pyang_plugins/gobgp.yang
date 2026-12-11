@@ -275,6 +275,15 @@ module gobgp {
         "Time interval in seconds that a BGP session will be
         in idle state after neighbor reset operation.";
     }
+
+    leaf delay-open-time {
+      type uint16;
+      default 0;
+      description
+        "RFC 4271 Section 8.1.1 DelayOpen optional session attribute.
+        Initial value for DelayOpenTimer in seconds. The OPEN
+        message is delayed when this is greater than 0.";
+    }
   }
 
 

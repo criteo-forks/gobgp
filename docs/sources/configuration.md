@@ -75,6 +75,9 @@
         connect-retry = 5 #unit of measurement is seconds
         hold-time = 9 #unit of measurement is seconds
         keepalive-interval = 3 #unit of measurement is seconds
+        delay-open-time = 0 #RFC 4271 DelayOpen, whole seconds, 0: disabled
+        # SendNOTIFICATIONwithoutOPEN is not implemented: while the timer runs, a bad OPEN or a lost
+        # collision still gets a NOTIFICATION, although no OPEN was sent (RFC 4271 8.1.1 says not to by default)
     [neighbors.transport.config]
         passive-mode = true
         local-address = "192.168.10.1"

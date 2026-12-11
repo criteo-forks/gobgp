@@ -541,3 +541,27 @@ func TestNewGlobalFromConfigStruct_UnsetAddresses(t *testing.T) {
 	assert.Equal(t, "", g.GetRouterId(), "router_id")
 	assert.Empty(t, g.GetListenAddresses(), "listen_addresses")
 }
+
+func TestNewPeerFromConfigStructDelayOpenTimers(t *testing.T) {
+	n := &Neighbor{}
+	n.Config.NeighborAddress = netip.MustParseAddr("192.0.2.1")
+	n.State.NeighborAddress = netip.MustParseAddr("192.0.2.1")
+	n.Config.PeerAs = 65001
+	n.Config.LocalAs = 65000
+	n.Config.PeerType = PEER_TYPE_EXTERNAL
+	n.State.PeerAs = 65001
+	n.State.LocalAs = 65000
+	n.State.PeerType = PEER_TYPE_EXTERNAL
+	n.Timers.Config.ConnectRetry = 120
+	n.Timers.Config.HoldTime = 90
+	n.Timers.Config.KeepaliveInterval = 30
+	n.Timers.Config.IdleHoldTimeAfterReset = 30
+	n.Timers.Config.DelayOpenTime = 45
+	n.AfiSafis = []AfiSafi{{Config: AfiSafiConfig{AfiSafiName: AFI_SAFI_TYPE_IPV4_UNICAST}}}
+
+	a := NewPeerFromConfigStruct(n)
+	require.NotNil(t, a)
+	require.NotNil(t, a.Timers)
+	require.NotNil(t, a.Timers.Config)
+	assert.Equal(t, uint64(45), a.Timers.Config.DelayOpenTime)
+}

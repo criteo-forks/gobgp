@@ -1013,6 +1013,10 @@ func newNeighborFromAPIStruct(a *api.Peer) (*oc.Neighbor, error) {
 			pconf.Timers.Config.KeepaliveInterval = float64(a.Timers.Config.KeepaliveInterval)
 			pconf.Timers.Config.MinimumAdvertisementInterval = float64(a.Timers.Config.MinimumAdvertisementInterval)
 			pconf.Timers.Config.IdleHoldTimeAfterReset = float64(a.Timers.Config.IdleHoldTimeAfterReset)
+			if a.Timers.Config.DelayOpenTime > uint64(^uint16(0)) {
+				return nil, fmt.Errorf("invalid delay-open-time: %d", a.Timers.Config.DelayOpenTime)
+			}
+			pconf.Timers.Config.DelayOpenTime = uint16(a.Timers.Config.DelayOpenTime)
 		}
 		if a.Timers.State != nil {
 			pconf.Timers.State.KeepaliveInterval = float64(a.Timers.State.KeepaliveInterval)
@@ -1176,6 +1180,10 @@ func newPeerGroupFromAPIStruct(a *api.PeerGroup) (*oc.PeerGroup, error) {
 			pconf.Timers.Config.KeepaliveInterval = float64(a.Timers.Config.KeepaliveInterval)
 			pconf.Timers.Config.MinimumAdvertisementInterval = float64(a.Timers.Config.MinimumAdvertisementInterval)
 			pconf.Timers.Config.IdleHoldTimeAfterReset = float64(a.Timers.Config.IdleHoldTimeAfterReset)
+			if a.Timers.Config.DelayOpenTime > uint64(^uint16(0)) {
+				return nil, fmt.Errorf("invalid delay-open-time: %d", a.Timers.Config.DelayOpenTime)
+			}
+			pconf.Timers.Config.DelayOpenTime = uint16(a.Timers.Config.DelayOpenTime)
 		}
 		if a.Timers.State != nil {
 			pconf.Timers.State.KeepaliveInterval = float64(a.Timers.State.KeepaliveInterval)

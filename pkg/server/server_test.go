@@ -813,6 +813,260 @@ func waitPeerState(t *testing.T, s *BgpServer, state api.PeerState_SessionState,
 	newPeerStateWaiter(s, state, expectedFamilies...).Wait(t, timeout)
 }
 
+func TestDelayOpenTimerSessionEstablishment(t *testing.T) {
+	assert := assert.New(t)
+
+	const delayOpenTime = 2 // seconds
+
+	server1 := NewBgpServer()
+	go server1.Serve()
+	err := server1.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{
+			Asn:        65001,
+			RouterId:   "1.1.1.1",
+			ListenPort: 10279,
+		},
+	})
+	assert.NoError(err)
+	defer server1.StopBgp(context.Background(), &api.StopBgpRequest{})
+
+	server2 := NewBgpServer()
+	go server2.Serve()
+	err = server2.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{
+			Asn:        65002,
+			RouterId:   "2.2.2.2",
+			ListenPort: -1,
+		},
+	})
+	assert.NoError(err)
+	defer server2.StopBgp(context.Background(), &api.StopBgpRequest{})
+
+	peer1 := &api.Peer{
+		Conf: &api.PeerConf{
+			NeighborAddress: "127.0.0.1",
+			PeerAsn:         65002,
+		},
+		Transport: &api.Transport{PassiveMode: true},
+		Timers: &api.Timers{
+			Config: &api.TimersConfig{
+				DelayOpenTime: delayOpenTime,
+			},
+		},
+	}
+	err = server1.AddPeer(context.Background(), &api.AddPeerRequest{Peer: peer1})
+	assert.NoError(err)
+
+	peer2 := &api.Peer{
+		Conf: &api.PeerConf{
+			NeighborAddress: "127.0.0.1",
+			PeerAsn:         65001,
+		},
+		Transport: &api.Transport{RemotePort: 10279},
+		Timers: &api.Timers{
+			Config: &api.TimersConfig{
+				DelayOpenTime: delayOpenTime,
+			},
+		},
+	}
+
+	active1 := newPeerStateWaiter(server1, api.PeerState_SESSION_STATE_ACTIVE)
+	active2 := newPeerStateWaiter(server2, api.PeerState_SESSION_STATE_ACTIVE)
+	established1 := newPeerStateWaiter(server1, api.PeerState_SESSION_STATE_ESTABLISHED)
+	established2 := newPeerStateWaiter(server2, api.PeerState_SESSION_STATE_ESTABLISHED)
+
+	// Record the time just before triggering the connection so we can measure
+	// how long server1 stayed in ACTIVE with the delay open timer ticking.
+	beforeConnect := time.Now()
+	err = server2.AddPeer(context.Background(), &api.AddPeerRequest{Peer: peer2})
+	assert.NoError(err)
+
+	active1.Wait(t, 1*time.Second)
+	active2.Wait(t, 1*time.Second)
+
+	// Neither side sends OPEN before its DelayOpenTimer expires, so the
+	// session cannot come up earlier than ~delayOpenTime.
+	established1.Wait(t, (delayOpenTime+5)*time.Second)
+	established2.Wait(t, 5*time.Second)
+	require.GreaterOrEqual(t,
+		time.Since(beforeConnect),
+		time.Duration(delayOpenTime-1)*time.Second,
+		"session should not establish before the DelayOpenTimer expires",
+	)
+}
+
+// The listener has DelayOpen on a long timer; the initiator does not and sends
+// its OPEN right away. The listener must take Event 20 instead of waiting.
+func TestDelayOpenTimerIgnoredOnOpenReceptionPassive(t *testing.T) {
+	assert := assert.New(t)
+
+	const delayOpenTime = 30 // seconds
+
+	server1 := NewBgpServer()
+	go server1.Serve()
+	err := server1.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{Asn: 65021, RouterId: "21.21.21.21", ListenPort: 10299},
+	})
+	assert.NoError(err)
+	defer server1.StopBgp(context.Background(), &api.StopBgpRequest{})
+
+	server2 := NewBgpServer()
+	go server2.Serve()
+	err = server2.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{Asn: 65022, RouterId: "22.22.22.22", ListenPort: -1},
+	})
+	assert.NoError(err)
+	defer server2.StopBgp(context.Background(), &api.StopBgpRequest{})
+
+	err = server1.AddPeer(context.Background(), &api.AddPeerRequest{Peer: &api.Peer{
+		Conf:      &api.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65022},
+		Transport: &api.Transport{PassiveMode: true},
+		Timers: &api.Timers{Config: &api.TimersConfig{
+			DelayOpenTime: delayOpenTime,
+		}},
+	}})
+	assert.NoError(err)
+
+	established1 := newPeerStateWaiter(server1, api.PeerState_SESSION_STATE_ESTABLISHED)
+	established2 := newPeerStateWaiter(server2, api.PeerState_SESSION_STATE_ESTABLISHED)
+
+	beforeConnect := time.Now()
+	err = server2.AddPeer(context.Background(), &api.AddPeerRequest{Peer: &api.Peer{
+		Conf:      &api.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65021},
+		Transport: &api.Transport{RemotePort: 10299},
+	}})
+	assert.NoError(err)
+
+	established1.Wait(t, 10*time.Second)
+	established2.Wait(t, 10*time.Second)
+	require.Less(t,
+		time.Since(beforeConnect),
+		time.Duration(delayOpenTime-1)*time.Second,
+		"listener should establish on receiving OPEN, not wait for DelayOpenTimer",
+	)
+}
+
+// TCP comes up after more than connect-retry seconds with DelayOpen running:
+// no connect-retry timer may fire and interfere while the delay is pending.
+func TestDelayOpenTimerLateTCPConnect(t *testing.T) {
+	assert := assert.New(t)
+
+	const (
+		connectRetry  = 1 // seconds
+		delayOpenTime = 1 // seconds
+	)
+
+	server1 := NewBgpServer()
+	go server1.Serve()
+	err := server1.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{Asn: 65031, RouterId: "31.31.31.31", ListenPort: -1},
+	})
+	assert.NoError(err)
+	defer server1.StopBgp(context.Background(), &api.StopBgpRequest{})
+
+	timers := &api.Timers{Config: &api.TimersConfig{
+		ConnectRetry:  connectRetry,
+		DelayOpenTime: delayOpenTime,
+	}}
+	err = server1.AddPeer(context.Background(), &api.AddPeerRequest{Peer: &api.Peer{
+		Conf:      &api.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65032},
+		Transport: &api.Transport{RemotePort: 10309},
+		Timers:    timers,
+	}})
+	assert.NoError(err)
+
+	// let several connect-retry intervals elapse before the peer listens
+	time.Sleep(2 * connectRetry * time.Second)
+
+	server2 := NewBgpServer()
+	go server2.Serve()
+	err = server2.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{Asn: 65032, RouterId: "32.32.32.32", ListenPort: 10309},
+	})
+	assert.NoError(err)
+	defer server2.StopBgp(context.Background(), &api.StopBgpRequest{})
+	err = server2.AddPeer(context.Background(), &api.AddPeerRequest{Peer: &api.Peer{
+		Conf:      &api.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65031},
+		Transport: &api.Transport{PassiveMode: true},
+		Timers:    timers,
+	}})
+	assert.NoError(err)
+
+	waitPeerState(t, server1, api.PeerState_SESSION_STATE_ESTABLISHED, (connectRetry+delayOpenTime+10)*time.Second)
+	waitPeerState(t, server2, api.PeerState_SESSION_STATE_ESTABLISHED, 5*time.Second)
+}
+
+func TestDelayOpenTimerIgnoredOnOpenReception(t *testing.T) {
+	assert := assert.New(t)
+
+	const delayOpenTime = 10 // seconds
+
+	server1 := NewBgpServer()
+	go server1.Serve()
+	err := server1.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{
+			Asn:        65011,
+			RouterId:   "11.11.11.11",
+			ListenPort: 10289,
+		},
+	})
+	assert.NoError(err)
+	defer server1.StopBgp(context.Background(), &api.StopBgpRequest{})
+
+	server2 := NewBgpServer()
+	go server2.Serve()
+	err = server2.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{
+			Asn:        65012,
+			RouterId:   "12.12.12.12",
+			ListenPort: -1,
+		},
+	})
+	assert.NoError(err)
+	defer server2.StopBgp(context.Background(), &api.StopBgpRequest{})
+
+	peer1 := &api.Peer{
+		Conf: &api.PeerConf{
+			NeighborAddress: "127.0.0.1",
+			PeerAsn:         65012,
+		},
+		Transport: &api.Transport{PassiveMode: true},
+	}
+	err = server1.AddPeer(context.Background(), &api.AddPeerRequest{Peer: peer1})
+	assert.NoError(err)
+
+	peer2 := &api.Peer{
+		Conf: &api.PeerConf{
+			NeighborAddress: "127.0.0.1",
+			PeerAsn:         65011,
+		},
+		Transport: &api.Transport{RemotePort: 10289},
+		Timers: &api.Timers{
+			Config: &api.TimersConfig{
+				DelayOpenTime: delayOpenTime,
+			},
+		},
+	}
+
+	active2 := newPeerStateWaiter(server2, api.PeerState_SESSION_STATE_ACTIVE)
+	established1 := newPeerStateWaiter(server1, api.PeerState_SESSION_STATE_ESTABLISHED)
+	established2 := newPeerStateWaiter(server2, api.PeerState_SESSION_STATE_ESTABLISHED)
+
+	beforeConnect := time.Now()
+	err = server2.AddPeer(context.Background(), &api.AddPeerRequest{Peer: peer2})
+	assert.NoError(err)
+
+	active2.Wait(t, 1*time.Second)
+	established1.Wait(t, 5*time.Second)
+	established2.Wait(t, 5*time.Second)
+
+	require.Less(t,
+		time.Since(beforeConnect),
+		time.Duration(delayOpenTime-1)*time.Second,
+		"session should establish before DelayOpenTime expires when OPEN is received while DelayOpenTimer is running",
+	)
+}
+
 func TestListPathEnableFiltered(test *testing.T) {
 	assert := assert.New(test)
 
